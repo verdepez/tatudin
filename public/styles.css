@@ -8995,4 +8995,32 @@ textarea {
   box-shadow: none;
 }
 
+/* Mobile Accessibility: WCAG 44x44px minimum touch targets */
+@media (max-width: 768px) {
+  .topbar .avatar {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .small-btn,
+  .member-toggle-btn,
+  .edit-commission-tag,
+  .calendar-view-toggle button,
+  .calendar-nav-btn,
+  .btn-sm,
+  .tab-btn,
+  .filter-pill,
+  .chip-btn,
+  .backoffice-quick-link {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .calendar-nav-btn {
+    min-width: 44px;
+  }
+}
+
 

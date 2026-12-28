@@ -457,7 +457,7 @@ function renderOnboarding(step = 0, authMode = 'register') {
 
         ${isLogin ? `
           <form class="onboarding-card auth-fade" data-onboarding-form="login">
-            <label>Email<input name="email" type="email" value="${onboarding.email || ''}" placeholder="artist@studio.com" autocomplete="email" required /></label>
+            <label>Email<input name="email" type="email" value="${escapeHtml(onboarding.email || '')}" placeholder="artist@studio.com" autocomplete="email" required /></label>
             <label>Contraseña<input name="password" type="password" placeholder="Tu contraseña" autocomplete="current-password" required /></label>
             <div style="text-align: right; margin-top: -6px; margin-bottom: 10px;">
               <button type="button" class="text-button" data-action="open-forgot-password" style="font-size: 12px; color: #a78bfa;">¿Olvidaste tu contraseña?</button>
@@ -472,8 +472,8 @@ function renderOnboarding(step = 0, authMode = 'register') {
         ` : `
           <form class="onboarding-card auth-fade" data-onboarding-form="register">
             <label>Nombre completo<input name="fullName" value="${onboarding.fullName || ''}" placeholder="Tu nombre completo" required /></label>
-            <label>Email<input name="email" type="email" value="${onboarding.email || ''}" placeholder="artist@studio.com" required /></label>
-            <label>Crea una contraseña<input name="password" type="password" placeholder="Mínimo 8 caracteres" minlength="8" required /></label>
+            <label>Email<input name="email" type="email" value="${escapeHtml(onboarding.email || '')}" placeholder="artist@studio.com" autocomplete="email" required /></label>
+            <label>Crea una contraseña<input name="password" type="password" placeholder="Mínimo 8 caracteres" minlength="8" autocomplete="new-password" required /></label>
             <button class="primary" type="submit" style="margin-top: 6px;">Crear cuenta <span>→</span></button>
             <p class="form-error"></p>
             <div class="auth-switch-prompt">
@@ -3901,7 +3901,7 @@ async function renderSettings() {
                 <div class="setting-item-body">
                   <div class="setting-item-top">
                     <div class="setting-item-title" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                      <h3>${m.full_name}</h3>
+                      <h3>${escapeHtml(m.full_name)}</h3>
                       <span class="artist-chip ${rInfo.class}">${rInfo.label}</span>
                       <span class="member-status ${m.status}">${m.status === 'active' ? 'Activo' : 'Inactivo'}</span>
                       ${m.has_app_access ? `<span class="badge" style="background: rgba(16, 185, 129, 0.12); color: #059669; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; gap: 4px;">${icon('phone')} <span>Acceso App</span></span>` : `<span class="badge" style="background: rgba(107, 114, 128, 0.12); color: #4b5563; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; gap: 4px;">${icon('lock')} <span>Sin acceso app</span></span>`}
@@ -3920,7 +3920,7 @@ async function renderSettings() {
                     </div>
                   </div>
                   <div class="setting-item-sub" style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-                    <button class="edit-commission-tag" data-action="edit-agreement" data-membership-id="${m.membership_id}" data-artist-name="${m.full_name}" data-agreement-type="${agreeType}" data-commission="${m.commission_percent || 70}" data-fixed-amount="${m.fixed_amount || 0}" data-has-app-access="${m.has_app_access !== false}" data-responsible-id="${m.responsible_user_id || ''}" title="Editar modalidad de acuerdo y permisos">
+                    <button class="edit-commission-tag" data-action="edit-agreement" data-membership-id="${m.membership_id}" data-artist-name="${escapeHtml(m.full_name)}" data-agreement-type="${agreeType}" data-commission="${m.commission_percent || 70}" data-fixed-amount="${m.fixed_amount || 0}" data-has-app-access="${m.has_app_access !== false}" data-responsible-id="${m.responsible_user_id || ''}" title="Editar modalidad de acuerdo y permisos">
                       ${agreementIcon} ${agreementLabel}
                     </button>
                     ${m.responsible_name ? `<span class="member-meta" style="color: var(--ink); font-size: 11.5px; display: inline-flex; align-items: center; gap: 4px;">${icon('user')} A cargo: <strong>${m.responsible_name}</strong></span>` : ''}
@@ -4494,7 +4494,7 @@ async function renderManagers() {
                 <div class="setting-item-body">
                   <div class="setting-item-top">
                     <div class="setting-item-title" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                      <h3>${m.full_name}</h3>
+                      <h3>${escapeHtml(m.full_name)}</h3>
                       <span class="artist-chip ${rInfo.class}">${rInfo.label}</span>
                       <span class="member-status ${m.status}">${m.status === 'active' ? 'Activo' : 'Inactivo'}</span>
                       ${m.has_app_access ? `<span class="badge" style="background: rgba(16, 185, 129, 0.12); color: #059669; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; gap: 4px;">${icon('phone')} <span>Acceso App</span></span>` : `<span class="badge" style="background: rgba(107, 114, 128, 0.12); color: #4b5563; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; gap: 4px;">${icon('lock')} <span>Sin acceso app</span></span>`}
@@ -4513,7 +4513,7 @@ async function renderManagers() {
                     </div>
                   </div>
                   <div class="setting-item-sub" style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-                    <button class="edit-commission-tag" data-action="edit-agreement" data-membership-id="${m.membership_id}" data-artist-name="${m.full_name}" data-agreement-type="${agreeType}" data-commission="${m.commission_percent || 70}" data-fixed-amount="${m.fixed_amount || 0}" data-has-app-access="${m.has_app_access !== false}" data-responsible-id="${m.responsible_user_id || ''}" title="Editar modalidad de acuerdo y permisos">
+                    <button class="edit-commission-tag" data-action="edit-agreement" data-membership-id="${m.membership_id}" data-artist-name="${escapeHtml(m.full_name)}" data-agreement-type="${agreeType}" data-commission="${m.commission_percent || 70}" data-fixed-amount="${m.fixed_amount || 0}" data-has-app-access="${m.has_app_access !== false}" data-responsible-id="${m.responsible_user_id || ''}" title="Editar modalidad de acuerdo y permisos">
                       ${agreementIcon} ${agreementLabel}
                     </button>
                     ${m.responsible_name ? `<span class="member-meta" style="color: var(--ink); font-size: 11.5px; display: inline-flex; align-items: center; gap: 4px;">${icon('user')} A cargo: <strong>${m.responsible_name}</strong></span>` : ''}
@@ -9725,20 +9725,20 @@ async function userProfileModal() {
 
     <form data-form="user-profile" style="margin-top: 10px;">
       <label>Nombre completo
-        <input name="fullName" value="${currentUser?.full_name || currentUser?.fullName || ''}" required />
+        <input name="fullName" value="${escapeHtml(currentUser?.full_name || currentUser?.fullName || '')}" autocomplete="name" required />
       </label>
       <label>Email
-        <input name="email" type="email" value="${currentUser?.email || ''}" required />
+        <input name="email" type="email" value="${escapeHtml(currentUser?.email || '')}" autocomplete="email" required />
       </label>
 
       <div style="border-top: 1px solid var(--line); padding-top: 12px; margin-top: 4px;">
         <p class="eyebrow">CAMBIAR CONTRASEÑA (OPCIONAL)</p>
         <div class="form-grid">
           <label>Contraseña actual
-            <input name="currentPassword" type="password" placeholder="Tu contraseña actual" />
+            <input name="currentPassword" type="password" placeholder="Tu contraseña actual" autocomplete="current-password" />
           </label>
           <label>Nueva contraseña
-            <input name="newPassword" type="password" placeholder="Mínimo 8 caracteres" minlength="8" />
+            <input name="newPassword" type="password" placeholder="Mínimo 8 caracteres" minlength="8" autocomplete="new-password" />
           </label>
         </div>
       </div>
@@ -9817,10 +9817,10 @@ function openResetPasswordModal(token) {
       </div>
       <form id="form-reset-pass" style="display: flex; flex-direction: column; gap: 12px;">
         <label style="font-size: 13px; font-weight: 600;">Nueva Contraseña
-          <input type="password" name="newPassword" placeholder="Mínimo 8 caracteres" minlength="8" required style="margin-top: 4px;" />
+          <input type="password" name="newPassword" placeholder="Mínimo 8 caracteres" minlength="8" autocomplete="new-password" required style="margin-top: 4px;" />
         </label>
         <label style="font-size: 13px; font-weight: 600;">Confirmar Contraseña
-          <input type="password" name="confirmPassword" placeholder="Repite tu nueva contraseña" minlength="8" required style="margin-top: 4px;" />
+          <input type="password" name="confirmPassword" placeholder="Repite tu nueva contraseña" minlength="8" autocomplete="new-password" required style="margin-top: 4px;" />
         </label>
         <p id="reset-pass-msg" style="font-size: 13px; margin: 0; min-height: 20px;"></p>
         <div style="display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px;">
