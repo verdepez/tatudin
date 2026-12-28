@@ -318,3 +318,9 @@ CREATE TABLE IF NOT EXISTS user_oauth_accounts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_user_oauth_accounts_user_id ON user_oauth_accounts (user_id);
+
+-- Sync SERIAL sequences after explicit ID seeds
+SELECT setval(pg_get_serial_sequence('studios', 'id'), COALESCE((SELECT MAX(id) FROM studios), 1));
+SELECT setval(pg_get_serial_sequence('spaces', 'id'), COALESCE((SELECT MAX(id) FROM spaces), 1));
+SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE((SELECT MAX(id) FROM users), 1));
+SELECT setval(pg_get_serial_sequence('clients', 'id'), COALESCE((SELECT MAX(id) FROM clients), 1));

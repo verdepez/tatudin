@@ -19,7 +19,7 @@ test.describe('E2E: Agenda, Creación de Citas y Sincronización con Finanzas', 
       await loginForm.locator('button[type="submit"]').click();
     }
     await expect(page.locator('#workspace')).toBeVisible({ timeout: 10000 });
-    await expect(page.locator('#app h1').first()).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('#app h1').first()).toContainText(/Lienzo|Hoy/i, { timeout: 10000 });
   });
 
   test('Debe navegar a la agenda, cambiar entre vistas y abrir modal de filtros', async ({ page }) => {
