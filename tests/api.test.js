@@ -461,12 +461,17 @@ test('Portfolio: Delete gallery item /api/portfolio/gallery/:id', async () => {
 });
 
 test('Public Portfolio: Fetch public landing page by handle /api/public/portfolio/:handle', async () => {
+  const featuresRes = await request('/api/system/features');
   const res = await request(`/api/public/portfolio/${testHandle}`);
-  assert.equal(res.status, 200);
-  assert.ok(res.data.portfolio);
-  assert.equal(res.data.portfolio.handle, testHandle);
-  assert.ok(res.data.portfolio.artist_name);
-  assert.ok(Array.isArray(res.data.gallery));
+  if (featuresRes.data?.feature_microsite_enabled) {
+    assert.equal(res.status, 200);
+    assert.ok(res.data.portfolio);
+    assert.equal(res.data.portfolio.handle, testHandle);
+    assert.ok(res.data.portfolio.artist_name);
+    assert.ok(Array.isArray(res.data.gallery));
+  } else {
+    assert.equal(res.status, 403);
+  }
 });
 
 let createdTranscriptId = null;

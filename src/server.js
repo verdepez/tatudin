@@ -1,62 +1,34 @@
 import express from 'express';
-import pg from 'pg';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import zlib from 'node:zlib';
-import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { createPool } from './db/pool.js';
 import { seedStudioData } from './seed_studio.js';
 import { loginRateLimiter, passwordResetRateLimiter, publicApiRateLimiter } from './middlewares/rateLimiter.js';
 import { csrfProtection, generateCsrfToken } from './middlewares/csrf.js';
 import { sendPasswordResetEmail, sendAppointmentConfirmationEmail, sendLoyaltyAndAftercareEmail } from './services/mailer.js';
 import { logAuditEvent } from './services/auditLogger.js';
+import {
+  hashPassword,
+  verifyPassword,
+  parseCookies,
+  setSessionCookie,
+  clearSessionCookie,
+  clearAuthSessionCache,
+  clearUserSessionCache,
+  createAuthMiddlewares
+} from './utils/auth.js';
+import { createBackofficeRouter } from './routes/backoffice.js';
+import { createInventoryRouter } from './routes/inventory.js';
+
+export { clearAuthSessionCache, clearUserSessionCache };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const { Pool } = pg;
 const app = express();
 const port = Number(process.env.PORT || 3000);
-const rawDbUrl = process.env.DATABASE_URL || process.env.DATABASE_PUBLIC_URL || process.env.DATABASE_PRIVATE_URL || process.env.POSTGRES_URL;
-
-function createPool() {
-  const pghost = process.env.PGHOST;
-  const pguser = process.env.PGUSER;
-  const pgpassword = process.env.PGPASSWORD;
-  const pgdatabase = process.env.PGDATABASE;
-  const pgport = process.env.PGPORT || 5432;
-
-  if (pghost && pghost !== 'localhost' && pghost !== '127.0.0.1') {
-    const isInternal = pghost.includes('railway.internal');
-    return new Pool({
-      host: pghost,
-      port: Number(pgport),
-      user: pguser,
-      password: pgpassword,
-      database: pgdatabase,
-      ssl: isInternal ? false : { rejectUnauthorized: false }
-    });
-  }
-
-  if (rawDbUrl) {
-    const isInternal = rawDbUrl.includes('localhost') || 
-      rawDbUrl.includes('127.0.0.1') || 
-      rawDbUrl.includes('.railway.internal') || 
-      rawDbUrl.includes('railway.internal') || 
-      rawDbUrl.includes('@db:') || 
-      rawDbUrl.includes('@postgres:');
-
-    return new Pool({
-      connectionString: rawDbUrl,
-      ssl: isInternal ? false : { rejectUnauthorized: false }
-    });
-  }
-
-  return null;
-}
-
 let pool = createPool();
-const scrypt = promisify(crypto.scrypt);
-const sessionDuration = 1000 * 60 * 60 * 24 * 14;
 
 // In-memory debug logs buffer for real-time diagnostics
 const serverLogs = [];
@@ -96,6 +68,7 @@ app.get(['/app.js', '/styles.css', '/offline-store.js', '/speech-recognition.js'
   }
 
   const acceptEncoding = req.headers['accept-encoding'] || '';
+  res.setHeader('Vary', 'Accept-Encoding');
   if (acceptEncoding.includes('gzip')) {
     res.setHeader('Content-Encoding', 'gzip');
     const gzip = zlib.createGzip({ level: 6 });
@@ -118,137 +91,16 @@ app.use(express.static(path.join(__dirname, '..', 'public'), {
 app.use(csrfProtection());
 
 // CSRF Token endpoint
+const isProduction = process.env.NODE_ENV === 'production';
+
 app.get('/api/auth/csrf-token', (_request, response) => {
   const token = generateCsrfToken();
-  response.setHeader('Set-Cookie', `tatudin_csrf=${encodeURIComponent(token)}; SameSite=Lax; Path=/`);
+  const secureFlag = isProduction ? '; Secure' : '';
+  response.setHeader('Set-Cookie', `tatudin_csrf=${encodeURIComponent(token)}; SameSite=Lax; Path=/${secureFlag}`);
   return response.json({ csrfToken: token });
 });
 
-async function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derivedKey = await scrypt(password, salt, 64);
-  return `${salt}:${derivedKey.toString('hex')}`;
-}
-
-async function verifyPassword(password, storedHash) {
-  try {
-    if (!storedHash || typeof storedHash !== 'string') return false;
-    const parts = storedHash.split(':');
-    if (parts.length !== 2) return false;
-    const [salt, key] = parts;
-    if (!salt || !key) return false;
-    const derivedKey = await scrypt(password, salt, 64);
-    const keyBuf = Buffer.from(key, 'hex');
-    if (keyBuf.length !== derivedKey.length) return false;
-    return crypto.timingSafeEqual(keyBuf, derivedKey);
-  } catch (err) {
-    console.warn('[AUTH] Password verification warning:', err.message);
-    return false;
-  }
-}
-
-function parseCookies(request) {
-  return Object.fromEntries((request.headers.cookie || '').split(';').filter(Boolean).map((item) => {
-    const [key, ...value] = item.trim().split('=');
-    return [key, decodeURIComponent(value.join('='))];
-  }));
-}
-
-function setSessionCookie(response, sessionId) {
-  response.setHeader('Set-Cookie', `tatudin_session=${encodeURIComponent(sessionId)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${sessionDuration / 1000}`);
-}
-
-// High-performance in-memory session cache (20s TTL) to prevent database query stampedes on parallel frontend requests
-const authSessionCache = new Map();
-const AUTH_CACHE_TTL_MS = 20000;
-
-export function clearAuthSessionCache(sessionId = null) {
-  if (sessionId) {
-    authSessionCache.delete(sessionId);
-  } else {
-    authSessionCache.clear();
-  }
-}
-
-async function requireAuth(request, response, next) {
-  if (!pool) return response.status(503).json({ error: 'Database not configured' });
-  const sessionId = parseCookies(request).tatudin_session;
-  if (!sessionId) return response.status(401).json({ error: 'Debes iniciar sesión' });
-
-  const cached = authSessionCache.get(sessionId);
-  if (cached && (Date.now() - cached.time < AUTH_CACHE_TTL_MS)) {
-    request.user = cached.user;
-    request.studioId = cached.studioId;
-    request.sessionId = sessionId;
-    request.isSuperAdmin = cached.isSuperAdmin;
-    request.accountType = cached.accountType || cached.user?.account_type || 'independent';
-    return next();
-  }
-
-  try {
-    const result = await pool.query(`
-      SELECT u.id, u.email, u.full_name, u.is_superadmin, s_t.id AS session_id,
-             COALESCE(s_t.active_studio_id, sm.studio_id) AS studio_id,
-             sm.role, s.name AS studio_name,
-             COALESCE(s.account_type, 'independent') AS account_type,
-             COALESCE(sm.has_app_access, TRUE) AS has_app_access
-      FROM sessions s_t
-      JOIN users u ON u.id = s_t.user_id
-      LEFT JOIN studio_memberships sm ON sm.user_id = u.id AND sm.studio_id = COALESCE(s_t.active_studio_id, (
-        SELECT sm_sub.studio_id FROM studio_memberships sm_sub WHERE sm_sub.user_id = u.id AND sm_sub.status = 'active' LIMIT 1
-      )) AND sm.status = 'active'
-      LEFT JOIN studios s ON s.id = COALESCE(s_t.active_studio_id, sm.studio_id)
-      WHERE s_t.id = $1 AND s_t.expires_at > NOW() LIMIT 1
-    `, [sessionId]);
-
-    if (!result.rowCount) {
-      authSessionCache.delete(sessionId);
-      return response.status(401).json({ error: 'Sesión no válida o expirada' });
-    }
-
-    let userRow = result.rows[0];
-
-    // Restrict access if profile is configured without direct app access (guests / account-less artists)
-    if (userRow.has_app_access === false && !userRow.is_superadmin && userRow.role !== 'owner' && userRow.role !== 'admin') {
-      authSessionCache.delete(sessionId);
-      return response.status(403).json({ error: 'Este perfil no cuenta con acceso interactivo a la plataforma.' });
-    }
-
-    if (!userRow.studio_id) {
-      const defStudio = await pool.query("INSERT INTO studios (name, account_type, currency, timezone) VALUES ($1, 'independent', 'CLP', 'America/Santiago') RETURNING id, name", [`Estudio de ${userRow.full_name || 'Artista'}`]);
-      const newStudioId = defStudio.rows[0].id;
-      await pool.query("INSERT INTO studio_memberships (user_id, studio_id, role, has_app_access) VALUES ($1, $2, 'owner', TRUE)", [userRow.id, newStudioId]);
-      await pool.query('UPDATE sessions SET active_studio_id = $1 WHERE id = $2', [newStudioId, sessionId]);
-      await seedDefaultCategories(pool, newStudioId, 'independent');
-      userRow.studio_id = newStudioId;
-      userRow.role = 'owner';
-      userRow.studio_name = defStudio.rows[0].name;
-      userRow.account_type = 'independent';
-      userRow.has_app_access = true;
-    }
-
-    const isSuper = Boolean(userRow.is_superadmin || userRow.email === 'soyelroot@tatudin.cl');
-    userRow.is_superadmin = isSuper;
-    userRow.isSuperAdmin = isSuper;
-    userRow.account_type = userRow.account_type || 'independent';
-
-    request.user = userRow;
-    request.studioId = userRow.studio_id;
-    request.accountType = userRow.account_type;
-    request.sessionId = sessionId;
-    request.isSuperAdmin = isSuper;
-
-    authSessionCache.set(sessionId, {
-      time: Date.now(),
-      user: userRow,
-      studioId: userRow.studio_id,
-      accountType: userRow.account_type,
-      isSuperAdmin: isSuper
-    });
-
-    return next();
-  } catch (error) { return response.status(500).json({ error: error.message }); }
-}
+const { requireAuth, requireSuperAdmin } = createAuthMiddlewares({ getPool: () => pool, seedDefaultCategories });
 
 async function seedDefaultCategories(clientOrPool, studioId, accountType = 'independent') {
   const categories = accountType === 'studio' ? [
@@ -300,459 +152,9 @@ async function setSystemConfig(key, value) {
   }
 }
 
-async function requireSuperAdmin(request, response, next) {
-  return requireAuth(request, response, () => {
-    if (!request.isSuperAdmin) {
-      return response.status(403).json({ error: 'Acceso restringido: Se requieren privilegios de Administrador General (Root)' });
-    }
-    return next();
-  });
-}
 
 // ---------------- SYSTEM FEATURES & CONFIG ----------------
-app.get('/api/system/features', async (_request, response) => {
-  const micrositeEnabled = (await getSystemConfig('feature_microsite_enabled', 'false')) === 'true';
-  return response.json({
-    feature_microsite_enabled: micrositeEnabled
-  });
-});
-
-app.patch('/api/backoffice/features', requireSuperAdmin, async (request, response) => {
-  const { feature_microsite_enabled } = request.body;
-  if (feature_microsite_enabled !== undefined) {
-    await setSystemConfig('feature_microsite_enabled', String(Boolean(feature_microsite_enabled)));
-  }
-  const micrositeEnabled = (await getSystemConfig('feature_microsite_enabled', 'false')) === 'true';
-  return response.json({
-    ok: true,
-    feature_microsite_enabled: micrositeEnabled
-  });
-});
-
-// ---------------- PLATFORM THEME & UI KIT SYSTEM ----------------
-app.get('/api/system/theme', async (_request, response) => {
-  try {
-    const themeRaw = await getSystemConfig('platform_theme_config', '{}');
-    let themeObj = {};
-    try {
-      themeObj = JSON.parse(themeRaw);
-    } catch {
-      themeObj = {};
-    }
-    return response.json(themeObj);
-  } catch (err) {
-    return response.status(500).json({ error: err.message });
-  }
-});
-
-app.patch('/api/backoffice/theme', requireSuperAdmin, async (request, response) => {
-  try {
-    const { theme } = request.body;
-    if (!theme || typeof theme !== 'object') {
-      return response.status(400).json({ error: 'Formato de tema inválido' });
-    }
-    await setSystemConfig('platform_theme_config', JSON.stringify(theme));
-    if (typeof logAuditEvent === 'function') {
-      await logAuditEvent({
-        userId: request.userId,
-        studioId: request.studioId,
-        action: 'update_system_theme',
-        entityType: 'theme',
-        metadata: { theme }
-      });
-    }
-    return response.json({ ok: true, theme });
-  } catch (err) {
-    return response.status(500).json({ error: err.message });
-  }
-});
-
-// ---------------- BACKOFFICE ROOT ENDPOINTS ----------------
-app.get('/api/backoffice/artists', requireSuperAdmin, async (_request, response) => {
-  if (!pool) return response.status(503).json({ error: 'Database not configured' });
-  try {
-    const result = await pool.query(`
-      SELECT u.id, u.email, u.full_name, u.created_at,
-             sm.id AS membership_id, sm.role, sm.status,
-             COALESCE(sm.agreement_type, 'commission') AS agreement_type,
-             COALESCE(sm.commission_percent, 70.00)::numeric AS commission_percent,
-             COALESCE(sm.fixed_amount, 0.00)::numeric AS fixed_amount,
-             COALESCE(sm.has_app_access, TRUE) AS has_app_access,
-             sm.responsible_user_id,
-             resp_u.full_name AS responsible_name,
-             s.id AS studio_id, s.name AS studio_name,
-             COUNT(a.id)::integer AS total_appointments
-      FROM users u
-      LEFT JOIN studio_memberships sm ON sm.user_id = u.id
-      LEFT JOIN studios s ON s.id = sm.studio_id
-      LEFT JOIN users resp_u ON resp_u.id = sm.responsible_user_id
-      LEFT JOIN appointments a ON a.artist_id = u.id AND a.studio_id = sm.studio_id
-      GROUP BY u.id, u.email, u.full_name, u.created_at, sm.id, sm.role, sm.status, sm.agreement_type, sm.commission_percent, sm.fixed_amount, sm.has_app_access, sm.responsible_user_id, resp_u.full_name, s.id, s.name
-      ORDER BY u.created_at DESC
-    `);
-    return response.json(result.rows);
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.get('/api/backoffice/stats', requireSuperAdmin, async (_request, response) => {
-  try {
-    const micrositeEnabled = (await getSystemConfig('feature_microsite_enabled', 'false')) === 'true';
-    const [
-      usersCount,
-      studiosCount,
-      membershipsCount,
-      spacesCount,
-      appointmentsCount,
-      guestSpotsCount,
-      txSums,
-      recentUsers,
-      recentGuestSpots
-    ] = await Promise.all([
-      pool.query(`SELECT COUNT(*)::int AS total, 
-                         COUNT(CASE WHEN is_superadmin THEN 1 END)::int AS superadmins,
-                         COUNT(CASE WHEN created_at >= NOW() - INTERVAL '30 days' THEN 1 END)::int AS new_last_30_days
-                  FROM users`),
-      pool.query(`SELECT COUNT(*)::int AS total,
-                         COUNT(CASE WHEN account_type = 'studio' THEN 1 END)::int AS studios,
-                         COUNT(CASE WHEN account_type = 'independent' THEN 1 END)::int AS independents
-                  FROM studios`),
-      pool.query(`SELECT COUNT(*)::int AS total,
-                         COUNT(CASE WHEN role = 'resident' THEN 1 END)::int AS residents,
-                         COUNT(CASE WHEN role = 'nomad' THEN 1 END)::int AS nomads,
-                         COUNT(CASE WHEN role = 'owner' THEN 1 END)::int AS owners
-                  FROM studio_memberships WHERE status = 'active'`),
-      pool.query(`SELECT COUNT(*)::int AS total,
-                         COUNT(CASE WHEN is_active THEN 1 END)::int AS active
-                  FROM spaces`),
-      pool.query(`SELECT COUNT(*)::int AS total,
-                         COUNT(CASE WHEN status = 'confirmed' THEN 1 END)::int AS confirmed,
-                         COUNT(CASE WHEN status = 'deposit_paid' THEN 1 END)::int AS deposit_paid,
-                         COUNT(CASE WHEN status = 'completed' THEN 1 END)::int AS completed,
-                         COUNT(CASE WHEN status = 'cancelled' THEN 1 END)::int AS cancelled,
-                         COALESCE(SUM(price), 0)::numeric AS total_price_volume,
-                         COALESCE(SUM(deposit), 0)::numeric AS total_deposit_volume
-                  FROM appointments`),
-      pool.query(`SELECT COUNT(*)::int AS total,
-                         COUNT(CASE WHEN status = 'pending' THEN 1 END)::int AS pending,
-                         COUNT(CASE WHEN status = 'approved' THEN 1 END)::int AS approved,
-                         COUNT(CASE WHEN status = 'rejected' THEN 1 END)::int AS rejected
-                  FROM guest_spot_requests`),
-      pool.query(`SELECT 
-                    COALESCE(SUM(CASE WHEN kind = 'income' THEN amount ELSE 0 END), 0)::numeric AS total_income,
-                    COALESCE(SUM(CASE WHEN kind = 'expense' THEN amount ELSE 0 END), 0)::numeric AS total_expense
-                  FROM transactions`),
-      pool.query(`SELECT u.id, u.email, u.full_name, u.is_superadmin, u.created_at,
-                         COUNT(DISTINCT sm.studio_id)::int AS studio_count
-                  FROM users u
-                  LEFT JOIN studio_memberships sm ON sm.user_id = u.id
-                  GROUP BY u.id
-                  ORDER BY u.created_at DESC LIMIT 6`),
-      pool.query(`SELECT g.*, s.name AS studio_name 
-                  FROM guest_spot_requests g
-                  JOIN studios s ON s.id = g.studio_id
-                  ORDER BY g.created_at DESC LIMIT 6`)
-    ]);
-
-    return response.json({
-      features: {
-        feature_microsite_enabled: micrositeEnabled
-      },
-      system: {
-        serverTime: new Date().toISOString(),
-        nodeVersion: process.version,
-        databaseStatus: 'connected',
-        lawCompliance: 'Ley N° 19.628 - Datos técnicos y estadísticos anonimizados y agregados para monitoreo de estabilidad y optimización de plataforma.'
-      },
-      metrics: {
-        users: usersCount.rows[0],
-        studios: studiosCount.rows[0],
-        memberships: membershipsCount.rows[0],
-        spaces: spacesCount.rows[0],
-        appointments: appointmentsCount.rows[0],
-        guestSpots: guestSpotsCount.rows[0],
-        finances: txSums.rows[0]
-      },
-      recentUsers: recentUsers.rows,
-      recentGuestSpots: recentGuestSpots.rows
-    });
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.get('/api/backoffice/users', requireSuperAdmin, async (_request, response) => {
-  try {
-    const result = await pool.query(`
-      SELECT u.id, u.email, u.full_name, u.is_superadmin, u.created_at,
-             COALESCE(json_agg(json_build_object(
-               'studio_id', s.id,
-               'studio_name', s.name,
-               'role', sm.role,
-               'status', sm.status,
-               'account_type', s.account_type
-             )) FILTER (WHERE s.id IS NOT NULL), '[]') AS studios,
-             COUNT(DISTINCT a.id)::int AS appointment_count
-      FROM users u
-      LEFT JOIN studio_memberships sm ON sm.user_id = u.id
-      LEFT JOIN studios s ON s.id = sm.studio_id
-      LEFT JOIN appointments a ON a.artist_id = u.id
-      GROUP BY u.id
-      ORDER BY u.created_at DESC
-    `);
-    return response.json(result.rows);
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.patch('/api/backoffice/users/:id', requireSuperAdmin, async (request, response) => {
-  const { id } = request.params;
-  const { fullName, email, newPassword, isSuperAdmin } = request.body;
-  try {
-    const userRes = await pool.query('SELECT id, email, is_superadmin FROM users WHERE id = $1', [id]);
-    if (!userRes.rowCount) return response.status(404).json({ error: 'Usuario no encontrado' });
-
-    let updates = [];
-    let values = [];
-    let idx = 1;
-
-    if (fullName) {
-      updates.push(`full_name = $${idx++}`);
-      values.push(fullName.trim());
-    }
-    if (email) {
-      updates.push(`email = LOWER($${idx++})`);
-      values.push(email.trim());
-    }
-    if (typeof isSuperAdmin === 'boolean') {
-      updates.push(`is_superadmin = $${idx++}`);
-      values.push(isSuperAdmin);
-    }
-    if (newPassword) {
-      if (newPassword.length < 8) return response.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres' });
-      const hash = await hashPassword(newPassword);
-      updates.push(`password_hash = $${idx++}`);
-      values.push(hash);
-    }
-
-    if (!updates.length) return response.status(400).json({ error: 'Nada para actualizar' });
-
-    values.push(id);
-    const result = await pool.query(
-      `UPDATE users SET ${updates.join(', ')} WHERE id = $${idx} RETURNING id, email, full_name, is_superadmin`,
-      values
-    );
-    return response.json({ ok: true, user: result.rows[0] });
-  } catch (error) {
-    if (error.code === '23505') return response.status(409).json({ error: 'Ese email ya está registrado' });
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.get('/api/backoffice/studios', requireSuperAdmin, async (_request, response) => {
-  try {
-    const result = await pool.query(`
-      SELECT s.id, s.name, s.account_type, s.currency, s.timezone, s.created_at,
-             COALESCE(s.is_active, TRUE) AS is_active,
-             COUNT(DISTINCT sm.user_id)::int AS member_count,
-             COUNT(DISTINCT sp.id)::int AS space_count,
-             COUNT(DISTINCT a.id)::int AS appointment_count,
-             COALESCE(
-               (SELECT u.full_name FROM users u JOIN studio_memberships sm_own ON sm_own.user_id = u.id WHERE sm_own.studio_id = s.id AND sm_own.role = 'owner' LIMIT 1),
-               'Sin propietario'
-             ) AS owner_name
-      FROM studios s
-      LEFT JOIN studio_memberships sm ON sm.studio_id = s.id
-      LEFT JOIN spaces sp ON sp.studio_id = s.id
-      LEFT JOIN appointments a ON a.studio_id = s.id
-      GROUP BY s.id
-      ORDER BY s.created_at DESC
-    `);
-    return response.json(result.rows);
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.patch('/api/backoffice/studios/:id/toggle-active', requireSuperAdmin, async (request, response) => {
-  try {
-    const studioId = Number(request.params.id);
-    const result = await pool.query(
-      `UPDATE studios SET is_active = NOT COALESCE(is_active, TRUE) WHERE id = $1 RETURNING id, name, is_active`,
-      [studioId]
-    );
-    if (result.rows.length === 0) {
-      return response.status(404).json({ error: 'Estudio no encontrado' });
-    }
-    const studio = result.rows[0];
-    await pool.query(
-      `INSERT INTO audit_logs (studio_id, user_id, action, entity_type, entity_id, details) VALUES ($1, $2, $3, $4, $5, $6)`,
-      [studioId, request.user.id, studio.is_active ? 'studio_activated' : 'studio_deactivated', 'studio', studioId, JSON.stringify({ studio_name: studio.name, is_active: studio.is_active })]
-    );
-    return response.json(studio);
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.get('/api/backoffice/guest-spots', requireSuperAdmin, async (_request, response) => {
-  try {
-    const result = await pool.query(`
-      SELECT g.*, s.name AS studio_name, sp.name AS space_name
-      FROM guest_spot_requests g
-      JOIN studios s ON s.id = g.studio_id
-      LEFT JOIN spaces sp ON sp.id = g.space_id
-      ORDER BY g.created_at DESC
-    `);
-    return response.json(result.rows);
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.patch('/api/backoffice/guest-spots/:id', requireSuperAdmin, async (request, response) => {
-  const { id } = request.params;
-  const { status, notes } = request.body;
-  if (!['pending', 'approved', 'rejected'].includes(status)) {
-    return response.status(400).json({ error: 'Estado inválido (pending, approved, rejected)' });
-  }
-  try {
-    const result = await pool.query(
-      'UPDATE guest_spot_requests SET status = $1, notes = COALESCE($2, notes) WHERE id = $3 RETURNING *',
-      [status, notes, id]
-    );
-    if (!result.rowCount) return response.status(404).json({ error: 'Solicitud no encontrada' });
-    return response.json({ ok: true, request: result.rows[0] });
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.post('/api/backoffice/switch-studio-master', requireSuperAdmin, async (request, response) => {
-  const { studioId } = request.body;
-  if (!studioId) return response.status(400).json({ error: 'studioId es requerido' });
-  try {
-    const check = await pool.query('SELECT id, name FROM studios WHERE id = $1', [studioId]);
-    if (!check.rowCount) return response.status(404).json({ error: 'Estudio no encontrado' });
-
-    // Superadmin master access
-    await pool.query(`
-      INSERT INTO studio_memberships (user_id, studio_id, role, commission_percent)
-      VALUES ($1, $2, 'owner', 100.00)
-      ON CONFLICT (user_id, studio_id) DO NOTHING
-    `, [request.user.id, studioId]);
-
-    await pool.query('UPDATE sessions SET active_studio_id = $1 WHERE id = $2', [studioId, request.sessionId]);
-    return response.json({ ok: true, activeStudioId: Number(studioId), studioName: check.rows[0].name });
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.post('/api/backoffice/seed-demo', requireSuperAdmin, async (_request, response) => {
-  try {
-    console.log('[Backoffice] Siembra de datos demo solicitada por Superadmin...');
-    await seedStudioData(pool);
-    return response.json({ ok: true, message: 'Datos demo sembrados exitosamente' });
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.post('/api/backoffice/purge-production', requireSuperAdmin, async (request, response) => {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    console.log('[Backoffice] Purga de base de datos para producción solicitada por Superadmin...');
-
-    await client.query('DELETE FROM appointments');
-    await client.query('DELETE FROM transactions');
-    await client.query('DELETE FROM guest_spot_requests');
-    await client.query('DELETE FROM portfolio_gallery_items');
-    await client.query('DELETE FROM user_portfolios WHERE user_id NOT IN (SELECT id FROM users WHERE is_superadmin = TRUE)');
-    await client.query('DELETE FROM clients');
-    await client.query('DELETE FROM spaces');
-    await client.query('DELETE FROM commitment_categories');
-
-    await client.query('DELETE FROM studio_memberships WHERE user_id NOT IN (SELECT id FROM users WHERE is_superadmin = TRUE)');
-    await client.query(`DELETE FROM studios WHERE id NOT IN (
-      SELECT sm.studio_id FROM studio_memberships sm JOIN users u ON u.id = sm.user_id WHERE u.is_superadmin = TRUE
-    )`);
-    await client.query('DELETE FROM sessions WHERE user_id NOT IN (SELECT id FROM users WHERE is_superadmin = TRUE)');
-    await client.query('DELETE FROM users WHERE is_superadmin = FALSE AND email != $1', ['soyelroot@tatudin.cl']);
-
-    const rootStudio = await client.query(`
-      SELECT s.id FROM studios s 
-      JOIN studio_memberships sm ON sm.studio_id = s.id 
-      WHERE sm.user_id = $1 LIMIT 1
-    `, [request.user.id]);
-
-    if (rootStudio.rowCount) {
-      await seedDefaultCategories(client, rootStudio.rows[0].id, 'studio');
-    }
-
-    await client.query('COMMIT');
-
-    await logAuditEvent({
-      pool,
-      studioId: request.studioId,
-      userId: request.user.id,
-      action: 'backoffice.purge_production',
-      entityType: 'database',
-      details: { purgerEmail: request.user.email },
-      req: request
-    });
-
-    return response.json({
-      ok: true,
-      message: 'Base de datos purgada exitosamente. Todas las tablas quedaron limpias para producción.',
-      remainingUsersCount: 1
-    });
-  } catch (error) {
-    await client.query('ROLLBACK');
-    return response.status(500).json({ error: error.message });
-  } finally {
-    client.release();
-  }
-});
-
-app.get('/api/backoffice/audit-logs', requireSuperAdmin, async (request, response) => {
-  if (!pool) return response.status(503).json({ error: 'Database not configured' });
-  const limit = Math.min(100, Math.max(10, Number(request.query.limit) || 50));
-  const offset = Math.max(0, Number(request.query.offset) || 0);
-  const actionFilter = request.query.action ? String(request.query.action).trim() : null;
-
-  try {
-    let query = `
-      SELECT al.*, u.email as user_email, u.full_name as user_name, s.name as studio_name
-      FROM audit_logs al
-      LEFT JOIN users u ON u.id = al.user_id
-      LEFT JOIN studios s ON s.id = al.studio_id
-    `;
-    const params = [];
-    if (actionFilter) {
-      params.push(`%${actionFilter}%`);
-      query += ` WHERE al.action ILIKE $1`;
-    }
-    query += ` ORDER BY al.created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
-    params.push(limit, offset);
-
-    const result = await pool.query(query, params);
-    const countRes = await pool.query('SELECT COUNT(*)::int as total FROM audit_logs');
-
-    return response.json({
-      logs: result.rows,
-      total: countRes.rows[0]?.total || 0,
-      limit,
-      offset
-    });
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
+app.use(createBackofficeRouter({ getPool: () => pool, requireSuperAdmin, getSystemConfig, setSystemConfig, seedDefaultCategories }));
 // ---------------- AUTH & MULTI-STUDIO ----------------
 app.post('/api/auth/register', async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'Database not configured' });
@@ -796,22 +198,7 @@ app.post('/api/auth/login', loginRateLimiter, async (request, response) => {
     const cleanEmail = email.trim().toLowerCase();
 
     // 1. Fetch user by email
-    let userResult = await pool.query('SELECT * FROM users WHERE LOWER(email) = $1', [cleanEmail]);
-
-    // Self-healing bootstrap for soyelroot@tatudin.cl if missing
-    if (!userResult.rowCount && cleanEmail === 'soyelroot@tatudin.cl' && password === 'password123') {
-      try {
-        await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS is_superadmin BOOLEAN NOT NULL DEFAULT FALSE').catch(() => {});
-        const rootHash = await hashPassword('password123');
-        const ins = await pool.query(
-          'INSERT INTO users (email, password_hash, full_name, is_superadmin) VALUES ($1, $2, $3, TRUE) RETURNING *',
-          ['soyelroot@tatudin.cl', rootHash, 'Administrador General Tatudin']
-        );
-        userResult = ins;
-      } catch (bootErr) {
-        console.warn('[AUTH] Root self-bootstrap notice:', bootErr.message);
-      }
-    }
+    const userResult = await pool.query('SELECT * FROM users WHERE LOWER(email) = $1', [cleanEmail]);
 
     if (!userResult.rowCount || !userResult.rows[0]) {
       await logAuditEvent({
@@ -835,22 +222,16 @@ app.post('/api/auth/login', loginRateLimiter, async (request, response) => {
 
     const valid = await verifyPassword(password, user.password_hash);
     if (!valid) {
-      // Special recovery if root password was out of sync
-      if (cleanEmail === 'soyelroot@tatudin.cl' && password === 'password123') {
-        const freshHash = await hashPassword('password123');
-        await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [freshHash, user.id]);
-      } else {
-        await logAuditEvent({
-          pool,
-          userId: user.id,
-          action: 'auth.login_failed',
-          entityType: 'user',
-          entityId: user.id,
-          details: { email: cleanEmail, reason: 'invalid_password' },
-          req: request
-        });
-        return response.status(401).json({ error: 'Email o contraseña incorrectos' });
-      }
+      await logAuditEvent({
+        pool,
+        userId: user.id,
+        action: 'auth.login_failed',
+        entityType: 'user',
+        entityId: user.id,
+        details: { email: cleanEmail, reason: 'invalid_password' },
+        req: request
+      });
+      return response.status(401).json({ error: 'Email o contraseña incorrectos' });
     }
 
     // 2. Fetch active studio membership with valid app access
@@ -1030,6 +411,7 @@ app.post('/api/auth/reset-password', passwordResetRateLimiter, async (request, r
       await client.query('UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1', [resetRow.id]);
       await client.query('DELETE FROM sessions WHERE user_id = $1', [resetRow.user_id]);
       await client.query('COMMIT');
+      clearUserSessionCache(resetRow.user_id);
     } catch (dbErr) {
       await client.query('ROLLBACK');
       throw dbErr;
@@ -1075,12 +457,13 @@ app.post('/api/auth/logout', async (request, response) => {
     await pool.query('DELETE FROM sessions WHERE id = $1', [sessionId]);
     clearAuthSessionCache(sessionId);
   }
-  response.setHeader('Set-Cookie', 'tatudin_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
+  const secureFlag = isProduction ? '; Secure' : '';
+  response.setHeader('Set-Cookie', `tatudin_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secureFlag}`);
   return response.json({ ok: true });
 });
 
 // ---------------- LIVE DEBUG & DIAGNOSTICS ----------------
-app.get('/api/debug/info', async (_request, response) => {
+app.get('/api/debug/info', requireSuperAdmin, async (_request, response) => {
   const envUrl = process.env.DATABASE_URL || process.env.DATABASE_PUBLIC_URL || process.env.DATABASE_PRIVATE_URL || process.env.POSTGRES_URL || '';
   const sanitizedUrl = envUrl.replace(/\/\/[^:]+:[^@]+@/, '//***:***@');
   const isLocalhost = envUrl.includes('localhost') || envUrl.includes('127.0.0.1');
@@ -1145,75 +528,13 @@ app.get('/api/debug/info', async (_request, response) => {
   });
 });
 
-app.post('/api/debug/init-db', async (_request, response) => {
+app.post('/api/debug/init-db', requireSuperAdmin, async (_request, response) => {
   try {
     addLog('info', 'Ejecutando reinicialización de esquema bajo demanda vía Debug Mode...');
     await ensureAuthSchema();
     return response.json({ ok: true, message: 'Esquema de base de datos verificado e inicializado exitosamente' });
   } catch (err) {
     addLog('error', 'Error en reinicialización manual de BD: ' + err.message);
-    return response.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.post('/api/debug/reset-root', async (_request, response) => {
-  if (!pool) return response.status(503).json({ error: 'Base de datos no disponible' });
-  try {
-    const rootEmail = 'soyelroot@tatudin.cl';
-    const rootHash = await hashPassword('password123');
-    
-    await pool.query(`CREATE TABLE IF NOT EXISTS users (
-      id SERIAL PRIMARY KEY,
-      email TEXT NOT NULL UNIQUE,
-      password_hash TEXT NOT NULL,
-      full_name TEXT NOT NULL,
-      is_superadmin BOOLEAN NOT NULL DEFAULT FALSE,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )`).catch(() => {});
-    await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS is_superadmin BOOLEAN NOT NULL DEFAULT FALSE').catch(() => {});
-
-    let rootRes = await pool.query('SELECT id FROM users WHERE email = $1', [rootEmail]);
-    let rootUserId;
-    if (!rootRes.rowCount) {
-      const ins = await pool.query(
-        'INSERT INTO users (email, password_hash, full_name, is_superadmin) VALUES ($1, $2, $3, TRUE) RETURNING id',
-        [rootEmail, rootHash, 'Administrador General Tatudin']
-      );
-      rootUserId = ins.rows[0].id;
-    } else {
-      rootUserId = rootRes.rows[0].id;
-      await pool.query(
-        'UPDATE users SET password_hash = $1, full_name = $2, is_superadmin = TRUE WHERE id = $3',
-        [rootHash, 'Administrador General Tatudin', rootUserId]
-      );
-    }
-
-    // Ensure Master Studio & membership
-    let studioRes = await pool.query(`
-      SELECT s.id FROM studios s 
-      JOIN studio_memberships sm ON sm.studio_id = s.id 
-      WHERE sm.user_id = $1 LIMIT 1
-    `, [rootUserId]).catch(() => ({ rowCount: 0, rows: [] }));
-    
-    let studioId;
-    if (!studioRes.rowCount) {
-      const st = await pool.query("INSERT INTO studios (name, account_type, currency, timezone) VALUES ('Tatudin Master Studio', 'studio', 'CLP', 'America/Santiago') RETURNING id");
-      studioId = st.rows[0].id;
-      await pool.query("INSERT INTO studio_memberships (user_id, studio_id, role, commission_percent, status) VALUES ($1, $2, 'owner', 100.00, 'active') ON CONFLICT (user_id, studio_id) DO UPDATE SET status = 'active', role = 'owner'", [rootUserId, studioId]);
-    } else {
-      studioId = studioRes.rows[0].id;
-    }
-
-    await seedDefaultCategories(pool, studioId, 'studio').catch(() => {});
-    addLog('info', 'Usuario soyelroot@tatudin.cl restablecido exitosamente vía Debug Mode');
-    return response.json({
-      ok: true,
-      message: 'Superadmin soyelroot@tatudin.cl listo con clave password123',
-      userId: rootUserId,
-      studioId
-    });
-  } catch (err) {
-    addLog('error', 'Error restableciendo root user: ' + err.message);
     return response.status(500).json({ ok: false, error: err.message });
   }
 });
@@ -1296,7 +617,7 @@ app.get('/api/health', async (_request, response) => {
 });
 
 // ---------------- ONBOARDING ----------------
-app.get('/api/onboarding', async (_request, response) => {
+app.get('/api/onboarding', requireAuth, async (_request, response) => {
   if (!pool) return response.status(503).json({ error: 'Database not configured' });
   try {
     const result = await pool.query('SELECT * FROM onboarding_profiles WHERE id = 1');
@@ -1337,7 +658,7 @@ app.get('/api/onboarding', async (_request, response) => {
   }
 });
 
-app.put('/api/onboarding', async (request, response) => {
+app.put('/api/onboarding', requireAuth, async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'Database not configured' });
   const fields = ['role', 'fullName', 'email', 'professionalName', 'specialization', 'bio', 'studioName', 'artistCount', 'businessType', 'hasManager', 'managerName', 'studioLocation', 'acquisitionSource', 'goals', 'completed'];
   const values = fields.map((field) => request.body[field] ?? null);
@@ -1770,6 +1091,7 @@ app.patch('/api/members/:id', requireAuth, async (request, response) => {
         request.studioId
       ]);
     if (!result.rowCount) return response.status(404).json({ error: 'Miembro no encontrado' });
+    clearUserSessionCache(result.rows[0].user_id);
     return response.json(result.rows[0]);
   } catch (error) { return response.status(500).json({ error: error.message }); }
 });
@@ -4170,606 +3492,7 @@ app.post('/api/transactions', requireAuth, async (request, response) => {
 });
 
 // ---------------- INVENTORY API ENDPOINTS ----------------
-app.get('/api/inventory', requireAuth, async (request, response) => {
-  if (!pool) return response.status(503).json({ error: 'Database not configured' });
-  const studioId = request.studioId;
-  const userId = request.user.id;
-
-  try {
-    const isIndependent = (request.accountType === 'independent' || request.user?.account_type === 'independent');
-
-    if (isIndependent) {
-      // Independent artists have a single unified inventory of all items
-      const itemsRes = await pool.query(`
-        SELECT * FROM inventory_items 
-        WHERE (studio_id = $1 OR owner_user_id = $2) AND is_active = TRUE 
-        ORDER BY category ASC, name ASC
-      `, [studioId, userId]);
-
-      const lowStock = itemsRes.rows.filter(i => Number(i.quantity) <= Number(i.min_stock_alert));
-      const totalValuation = itemsRes.rows.reduce((acc, i) => acc + (Number(i.quantity) * Number(i.cost_price || 0)), 0);
-
-      return response.json({
-        items: itemsRes.rows,
-        studioItems: itemsRes.rows,
-        personalItems: itemsRes.rows,
-        members: [],
-        isUnified: true,
-        stats: {
-          totalItems: itemsRes.rowCount,
-          totalStudioItems: itemsRes.rowCount,
-          totalPersonalItems: itemsRes.rowCount,
-          lowStockCount: lowStock.length,
-          studioValuation: totalValuation,
-          personalValuation: totalValuation,
-          totalValuation
-        }
-      });
-    }
-
-    // Studio Account: Studio shared items + Current user's personal items
-    const studioItemsRes = await pool.query(`
-      SELECT * FROM inventory_items 
-      WHERE studio_id = $1 AND owner_user_id IS NULL AND is_active = TRUE 
-      ORDER BY category ASC, name ASC
-    `, [studioId]);
-
-    const personalItemsRes = await pool.query(`
-      SELECT * FROM inventory_items 
-      WHERE (studio_id = $1 OR studio_id IS NULL) AND owner_user_id = $2 AND is_active = TRUE 
-      ORDER BY category ASC, name ASC
-    `, [studioId, userId]);
-
-    const membersRes = await pool.query(`
-      SELECT u.id, u.full_name, u.email, sm.role, sm.status 
-      FROM studio_memberships sm 
-      JOIN users u ON u.id = sm.user_id 
-      WHERE sm.studio_id = $1 AND sm.status = 'active'
-      ORDER BY u.full_name ASC
-    `, [studioId]);
-
-    const lowStockStudio = studioItemsRes.rows.filter(i => Number(i.quantity) <= Number(i.min_stock_alert));
-    const lowStockPersonal = personalItemsRes.rows.filter(i => Number(i.quantity) <= Number(i.min_stock_alert));
-    const allItems = [...studioItemsRes.rows, ...personalItemsRes.rows];
-
-    return response.json({
-      items: allItems,
-      studioItems: studioItemsRes.rows,
-      personalItems: personalItemsRes.rows,
-      members: membersRes.rows,
-      isUnified: false,
-      stats: {
-        totalStudioItems: studioItemsRes.rowCount,
-        totalPersonalItems: personalItemsRes.rowCount,
-        lowStockCount: lowStockStudio.length + lowStockPersonal.length,
-        studioValuation: studioItemsRes.rows.reduce((acc, i) => acc + (Number(i.quantity) * Number(i.cost_price || 0)), 0),
-        personalValuation: personalItemsRes.rows.reduce((acc, i) => acc + (Number(i.quantity) * Number(i.cost_price || 0)), 0)
-      }
-    });
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.post('/api/inventory/items', requireAuth, async (request, response) => {
-  if (!pool) return response.status(503).json({ error: 'Database not configured' });
-  const {
-    id,
-    name,
-    category = 'needles',
-    unit = 'units',
-    quantity = 0,
-    minStockAlert = 5,
-    costPrice = 0,
-    salePrice = 0,
-    sku = '',
-    imageUrl = '',
-    isPersonal = false
-  } = request.body;
-
-  if (!name?.trim()) {
-    return response.status(400).json({ error: 'El nombre del insumo es obligatorio' });
-  }
-
-  const validCategories = ['needles', 'inks', 'hygiene', 'aftercare', 'equipment', 'merch', 'other'];
-  const cleanCategory = validCategories.includes(category) ? category : 'other';
-
-  const validUnits = ['units', 'boxes', 'bottles', 'packs', 'rolls', 'ml'];
-  const unitAliases = {
-    unit: 'units', units: 'units', u: 'units', unidad: 'units', unidades: 'units',
-    box: 'boxes', boxes: 'boxes', caja: 'boxes', cajas: 'boxes',
-    bottle: 'bottles', bottles: 'bottles', frasco: 'bottles', frascos: 'bottles',
-    pack: 'packs', packs: 'packs', paquete: 'packs', paquetes: 'packs',
-    roll: 'rolls', rolls: 'rolls', rollo: 'rolls', rollos: 'rolls',
-    ml: 'ml', mililitro: 'ml', mililitros: 'ml'
-  };
-  const cleanUnit = unitAliases[String(unit || '').toLowerCase().trim()] || (validUnits.includes(unit) ? unit : 'units');
-
-  const studioId = request.studioId;
-
-  try {
-    // Check studio account type and role permissions
-    const studioRes = await pool.query('SELECT account_type FROM studios WHERE id = $1', [studioId]);
-    const isStudioAccount = (studioRes.rows[0]?.account_type === 'studio');
-    const userRole = request.user.role;
-    const isOwnerOrAdmin = (!isStudioAccount || userRole === 'owner' || userRole === 'admin' || request.isSuperAdmin);
-
-    if (id) {
-      // Check existing item
-      const itemCheck = await pool.query('SELECT * FROM inventory_items WHERE id = $1 AND studio_id = $2', [id, studioId]);
-      if (!itemCheck.rowCount) {
-        return response.status(404).json({ error: 'Insumo no encontrado' });
-      }
-      const existing = itemCheck.rows[0];
-
-      // If it's a studio item and this is a studio account, only owner/admin can edit
-      if (existing.owner_user_id === null && isStudioAccount && !isOwnerOrAdmin) {
-        return response.status(403).json({ error: 'Solo los administradores del estudio pueden modificar insumos del estudio' });
-      }
-      // If it's a personal item, only its owner can edit
-      if (existing.owner_user_id !== null && existing.owner_user_id !== request.user.id && !request.isSuperAdmin) {
-        return response.status(403).json({ error: 'No tienes permiso para modificar este insumo personal' });
-      }
-
-      // Update existing item
-      const updateRes = await pool.query(`
-        UPDATE inventory_items SET
-          name = $1,
-          category = $2,
-          unit = $3,
-          quantity = $4,
-          min_stock_alert = $5,
-          cost_price = $6,
-          sale_price = $7,
-          sku = $8,
-          image_url = $9,
-          updated_at = NOW()
-        WHERE id = $10 AND studio_id = $11 RETURNING *
-      `, [
-        name.trim(),
-        cleanCategory,
-        cleanUnit,
-        Math.max(0, Number(quantity) || 0),
-        Math.max(0, Number(minStockAlert) || 0),
-        Math.max(0, Number(costPrice) || 0),
-        Math.max(0, Number(salePrice) || 0),
-        (sku || '').trim(),
-        (imageUrl || '').trim(),
-        id,
-        studioId
-      ]);
-
-      const updatedItem = updateRes.rows[0];
-      return response.json({ ok: true, id: updatedItem.id, item: updatedItem, ...updatedItem });
-    }
-
-    // Creating new item: check permissions if creating studio stock
-    if (!isPersonal && isStudioAccount && !isOwnerOrAdmin) {
-      return response.status(403).json({ error: 'Solo los administradores del estudio pueden agregar insumos al catálogo del estudio' });
-    }
-
-    const ownerUserId = (!isStudioAccount || isPersonal) ? request.user.id : null;
-
-    // Insert new item
-    const insRes = await pool.query(`
-      INSERT INTO inventory_items (
-        studio_id, owner_user_id, name, category, unit, quantity, min_stock_alert, cost_price, sale_price, sku, image_url
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *
-    `, [
-      studioId,
-      ownerUserId,
-      name.trim(),
-      cleanCategory,
-      cleanUnit,
-      Math.max(0, Number(quantity) || 0),
-      Math.max(0, Number(minStockAlert) || 0),
-      Math.max(0, Number(costPrice) || 0),
-      Math.max(0, Number(salePrice) || 0),
-      (sku || '').trim(),
-      (imageUrl || '').trim()
-    ]);
-
-    // Register initial stock movement if quantity > 0
-    if (Number(quantity) > 0) {
-      await pool.query(`
-        INSERT INTO inventory_movements (
-          item_id, studio_id, movement_type, quantity, unit_price, total_amount, from_user_id, notes
-        ) VALUES ($1, $2, 'adjustment', $3, $4, $5, $6, 'Stock inicial registrado')
-      `, [
-        insRes.rows[0].id,
-        studioId,
-        Number(quantity),
-        Number(costPrice) || 0,
-        (Number(quantity) * Number(costPrice || 0)),
-        request.user.id
-      ]);
-    }
-
-    const newItem = insRes.rows[0];
-    return response.status(201).json({ ok: true, id: newItem.id, item: newItem, ...newItem });
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.delete('/api/inventory/items/:id', requireAuth, async (request, response) => {
-  if (!pool) return response.status(503).json({ error: 'Database not configured' });
-  try {
-    const studioRes = await pool.query('SELECT account_type FROM studios WHERE id = $1', [request.studioId]);
-    const isStudioAccount = (studioRes.rows[0]?.account_type === 'studio');
-    const isOwnerOrAdmin = (!isStudioAccount || request.user.role === 'owner' || request.user.role === 'admin' || request.isSuperAdmin);
-
-    const itemCheck = await pool.query('SELECT * FROM inventory_items WHERE id = $1 AND studio_id = $2', [request.params.id, request.studioId]);
-    if (!itemCheck.rowCount) return response.status(404).json({ error: 'Insumo no encontrado' });
-    const item = itemCheck.rows[0];
-
-    if (item.owner_user_id === null && isStudioAccount && !isOwnerOrAdmin) {
-      return response.status(403).json({ error: 'Solo los administradores del estudio pueden eliminar insumos del estudio' });
-    }
-    if (item.owner_user_id !== null && item.owner_user_id !== request.user.id && !request.isSuperAdmin) {
-      if (isStudioAccount || !isOwnerOrAdmin) {
-        return response.status(403).json({ error: 'No tienes permiso para eliminar este insumo personal' });
-      }
-    }
-
-    const deleted = await pool.query(`
-      UPDATE inventory_items SET is_active = FALSE, updated_at = NOW() 
-      WHERE id = $1 AND studio_id = $2 RETURNING id
-    `, [request.params.id, request.studioId]);
-
-    return response.json({ ok: true, id: Number(request.params.id) });
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.get('/api/inventory/movements', requireAuth, async (request, response) => {
-  if (!pool) return response.status(503).json({ error: 'Database not configured' });
-  const studioId = request.studioId;
-  const userId = request.user.id;
-  const isStudioAccount = (request.accountType === 'studio');
-  const userRole = request.user.role;
-  const isOwnerOrAdmin = (!isStudioAccount || userRole === 'owner' || userRole === 'admin' || request.isSuperAdmin);
-
-  try {
-    let query = `
-      SELECT 
-        m.*,
-        i.name AS item_name,
-        i.category AS item_category,
-        i.unit AS item_unit,
-        u_from.full_name AS from_user_name,
-        u_to.full_name AS to_user_name,
-        a.title AS appointment_title
-      FROM inventory_movements m
-      JOIN inventory_items i ON i.id = m.item_id
-      LEFT JOIN users u_from ON u_from.id = m.from_user_id
-      LEFT JOIN users u_to ON u_to.id = m.to_user_id
-      LEFT JOIN appointments a ON a.id = m.appointment_id
-      WHERE m.studio_id = $1
-    `;
-    const params = [studioId];
-
-    if (isStudioAccount && !isOwnerOrAdmin) {
-      query += ` AND (m.from_user_id = $2 OR m.to_user_id = $2)`;
-      params.push(userId);
-    }
-
-    query += ` ORDER BY m.created_at DESC LIMIT 100`;
-
-    const res = await pool.query(query, params);
-    return response.json({ movements: res.rows });
-  } catch (error) {
-    return response.status(500).json({ error: error.message });
-  }
-});
-
-app.post('/api/inventory/movements', requireAuth, async (request, response) => {
-  if (!pool) return response.status(503).json({ error: 'Database not configured' });
-  const {
-    itemId,
-    movementType,
-    quantity,
-    unitPrice = 0,
-    totalAmount = 0,
-    toUserId = null,
-    appointmentId = null,
-    receiptImageUrl = '',
-    notes = '',
-    createFinancialRecord = false
-  } = request.body;
-
-  const validTypes = ['purchase', 'consumption', 'sale_external', 'transfer_internal', 'sale_internal', 'adjustment', 'request'];
-  if (!validTypes.includes(movementType)) {
-    return response.status(400).json({ error: 'Tipo de movimiento inválido' });
-  }
-
-  const qty = Number(quantity);
-  if (!qty || qty <= 0) {
-    return response.status(400).json({ error: 'La cantidad debe ser mayor a 0' });
-  }
-
-  const studioId = request.studioId;
-  const currentUserId = request.user.id;
-
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-
-    // 1. Fetch source item
-    const itemRes = await client.query('SELECT * FROM inventory_items WHERE id = $1 AND studio_id = $2 FOR UPDATE', [itemId, studioId]);
-    if (!itemRes.rowCount) {
-      await client.query('ROLLBACK');
-      return response.status(404).json({ error: 'Insumo no encontrado' });
-    }
-    const sourceItem = itemRes.rows[0];
-
-    // Check studio account type and role permissions
-    const studioRes = await client.query('SELECT account_type FROM studios WHERE id = $1', [studioId]);
-    const isStudioAccount = (studioRes.rows[0]?.account_type === 'studio');
-    const userRole = request.user.role;
-    const isOwnerOrAdmin = (!isStudioAccount || userRole === 'owner' || userRole === 'admin' || request.isSuperAdmin);
-    const isGuest = (userRole === 'nomad' || userRole === 'guest');
-
-    if (sourceItem.owner_user_id === null && isStudioAccount) {
-      if (movementType === 'consumption') {
-        if (isGuest && !request.isSuperAdmin) {
-          await client.query('ROLLBACK');
-          return response.status(403).json({ error: 'Los artistas guest deben solicitar insumos al estudio antes de consumirlos' });
-        }
-      } else if (movementType === 'request') {
-        // Allowed for guests & residents
-      } else {
-        if (!isOwnerOrAdmin) {
-          await client.query('ROLLBACK');
-          return response.status(403).json({ error: 'Solo los administradores del estudio pueden realizar este movimiento sobre insumos del estudio' });
-        }
-      }
-    } else if (sourceItem.owner_user_id !== null) {
-      if (sourceItem.owner_user_id !== currentUserId && !request.isSuperAdmin) {
-        await client.query('ROLLBACK');
-        return response.status(403).json({ error: 'No tienes permiso para registrar movimientos sobre este insumo personal' });
-      }
-    }
-
-    // If movement is a supply request
-    if (movementType === 'request') {
-      const movRes = await client.query(`
-        INSERT INTO inventory_movements (
-          item_id, studio_id, movement_type, quantity, unit_price, total_amount,
-          from_user_id, to_user_id, appointment_id, transaction_id, receipt_image_url, notes
-        ) VALUES ($1, $2, 'request', $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *
-      `, [
-        itemId,
-        studioId,
-        qty,
-        Number(sourceItem.cost_price || 0),
-        0,
-        currentUserId,
-        null,
-        appointmentId ? Number(appointmentId) : null,
-        null,
-        receiptImageUrl || '',
-        notes || 'Solicitud de insumo por artista'
-      ]);
-
-      await client.query('COMMIT');
-      return response.status(201).json({
-        ok: true,
-        movement: movRes.rows[0],
-        updatedItem: sourceItem,
-        isRequest: true
-      });
-    }
-
-    let newSourceQty = Number(sourceItem.quantity);
-    let calculatedTotal = Number(totalAmount) || (qty * (Number(unitPrice) || Number(sourceItem.cost_price || 0)));
-    let transactionId = null;
-
-    if (movementType === 'purchase') {
-      newSourceQty += qty;
-      if (createFinancialRecord && calculatedTotal > 0) {
-        const transRes = await client.query(`
-          INSERT INTO transactions (studio_id, kind, description, amount, occurred_on, artist_id)
-          VALUES ($1, 'expense', $2, $3, NOW()::date, $4) RETURNING id
-        `, [studioId, `Compra de insumo: ${sourceItem.name} (${qty} ${sourceItem.unit})`, calculatedTotal, currentUserId]);
-        transactionId = transRes.rows[0].id;
-      }
-    } else if (movementType === 'consumption') {
-      if (newSourceQty < qty) {
-        await client.query('ROLLBACK');
-        return response.status(400).json({ error: `Stock insuficiente. Disponible: ${newSourceQty} ${sourceItem.unit}` });
-      }
-      newSourceQty -= qty;
-    } else if (movementType === 'sale_external') {
-      if (newSourceQty < qty) {
-        await client.query('ROLLBACK');
-        return response.status(400).json({ error: `Stock insuficiente para venta. Disponible: ${newSourceQty} ${sourceItem.unit}` });
-      }
-      newSourceQty -= qty;
-      calculatedTotal = Number(totalAmount) || (qty * (Number(unitPrice) || Number(sourceItem.sale_price || 0)));
-      if (createFinancialRecord && calculatedTotal > 0) {
-        const transRes = await client.query(`
-          INSERT INTO transactions (studio_id, kind, description, amount, occurred_on, artist_id)
-          VALUES ($1, 'income', $2, $3, NOW()::date, $4) RETURNING id
-        `, [studioId, `Venta de insumo a cliente: ${sourceItem.name} (${qty} ${sourceItem.unit})`, calculatedTotal, currentUserId]);
-        transactionId = transRes.rows[0].id;
-      }
-    } else if (movementType === 'transfer_internal' || movementType === 'sale_internal') {
-      if (!toUserId) {
-        await client.query('ROLLBACK');
-        return response.status(400).json({ error: 'Debes seleccionar el artista receptor' });
-      }
-      if (newSourceQty < qty) {
-        await client.query('ROLLBACK');
-        return response.status(400).json({ error: `Stock insuficiente para transferir. Disponible: ${newSourceQty} ${sourceItem.unit}` });
-      }
-      newSourceQty -= qty;
-
-      // Transfer/Sale to target user's personal inventory
-      const targetItemRes = await client.query(`
-        SELECT * FROM inventory_items 
-        WHERE studio_id = $1 AND owner_user_id = $2 AND name = $3 AND is_active = TRUE
-      `, [studioId, toUserId, sourceItem.name]);
-
-      if (targetItemRes.rowCount) {
-        await client.query(`
-          UPDATE inventory_items SET quantity = quantity + $1, updated_at = NOW() WHERE id = $2
-        `, [qty, targetItemRes.rows[0].id]);
-      } else {
-        await client.query(`
-          INSERT INTO inventory_items (
-            studio_id, owner_user_id, name, category, unit, quantity, min_stock_alert, cost_price, sale_price, sku, image_url
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-        `, [
-          studioId,
-          toUserId,
-          sourceItem.name,
-          sourceItem.category,
-          sourceItem.unit,
-          qty,
-          sourceItem.min_stock_alert,
-          Number(unitPrice) || Number(sourceItem.cost_price),
-          sourceItem.sale_price,
-          sourceItem.sku,
-          sourceItem.image_url || ''
-        ]);
-      }
-
-      if (movementType === 'sale_internal' && createFinancialRecord && calculatedTotal > 0) {
-        const transRes = await client.query(`
-          INSERT INTO transactions (studio_id, kind, description, amount, occurred_on, artist_id)
-          VALUES ($1, 'income', $2, $3, NOW()::date, $4) RETURNING id
-        `, [studioId, `Venta interna de insumo: ${sourceItem.name} (${qty} ${sourceItem.unit})`, calculatedTotal, currentUserId]);
-        transactionId = transRes.rows[0].id;
-      }
-    } else if (movementType === 'adjustment') {
-      newSourceQty = Math.max(0, qty);
-    }
-
-    // 2. Update source item stock
-    await client.query('UPDATE inventory_items SET quantity = $1, updated_at = NOW() WHERE id = $2', [newSourceQty, itemId]);
-
-    // 3. Record movement
-    const movRes = await client.query(`
-      INSERT INTO inventory_movements (
-        item_id, studio_id, movement_type, quantity, unit_price, total_amount,
-        from_user_id, to_user_id, appointment_id, transaction_id, receipt_image_url, notes
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *
-    `, [
-      itemId,
-      studioId,
-      movementType,
-      qty,
-      Number(unitPrice) || 0,
-      calculatedTotal,
-      currentUserId,
-      toUserId ? Number(toUserId) : null,
-      appointmentId ? Number(appointmentId) : null,
-      transactionId,
-      receiptImageUrl || '',
-      notes || ''
-    ]);
-
-    await client.query('COMMIT');
-    return response.status(201).json({
-      ok: true,
-      movement: movRes.rows[0],
-      updatedItem: { ...sourceItem, quantity: newSourceQty }
-    });
-  } catch (err) {
-    await client.query('ROLLBACK');
-    return response.status(500).json({ error: err.message });
-  } finally {
-    client.release();
-  }
-});
-
-// CSV Import Endpoint
-app.post('/api/inventory/import-csv', requireAuth, async (request, response) => {
-  if (!pool) return response.status(503).json({ error: 'Database not configured' });
-  const { items = [], isPersonal = false } = request.body;
-
-  if (!Array.isArray(items) || items.length === 0) {
-    return response.status(400).json({ error: 'No se enviaron productos para importar' });
-  }
-
-  const studioId = request.studioId;
-  const studioRes = await pool.query('SELECT account_type FROM studios WHERE id = $1', [studioId]);
-  const isStudioAccount = (studioRes.rows[0]?.account_type === 'studio');
-  const userRole = request.user.role;
-  const isOwnerOrAdmin = (!isStudioAccount || userRole === 'owner' || userRole === 'admin' || request.isSuperAdmin);
-
-  if (!isPersonal && isStudioAccount && !isOwnerOrAdmin) {
-    return response.status(403).json({ error: 'Solo los administradores del estudio pueden importar insumos al catálogo del estudio' });
-  }
-
-  const ownerUserId = (!isStudioAccount || isPersonal) ? request.user.id : null;
-  const client = await pool.connect();
-
-  try {
-    await client.query('BEGIN');
-    const validCategories = ['needles', 'inks', 'hygiene', 'aftercare', 'equipment', 'merch', 'other'];
-    const validUnits = ['units', 'boxes', 'bottles', 'packs', 'ml', 'rolls'];
-    const unitAliases = {
-      unit: 'units', units: 'units', u: 'units', unidad: 'units', unidades: 'units',
-      box: 'boxes', boxes: 'boxes', caja: 'boxes', cajas: 'boxes',
-      bottle: 'bottles', bottles: 'bottles', frasco: 'bottles', frascos: 'bottles',
-      pack: 'packs', packs: 'packs', paquete: 'packs', paquetes: 'packs',
-      roll: 'rolls', rolls: 'rolls', rollo: 'rolls', rollos: 'rolls',
-      ml: 'ml', mililitro: 'ml', mililitros: 'ml'
-    };
-    let importedCount = 0;
-
-    for (const item of items) {
-      const name = (item.name || item.nombre || '').trim();
-      if (!name) continue;
-
-      let category = (item.category || item.categoria || 'other').toLowerCase().trim();
-      if (!validCategories.includes(category)) category = 'other';
-
-      const rawUnit = (item.unit || item.unidad || 'units').toLowerCase().trim();
-      const unit = unitAliases[rawUnit] || (validUnits.includes(rawUnit) ? rawUnit : 'units');
-
-      const quantity = Math.max(0, Number(item.quantity ?? item.stock ?? item.cantidad) || 0);
-      const minStockAlert = Math.max(0, Number(item.minStockAlert ?? item.min_stock_alert ?? item.min_stock ?? item.stock_minimo) || 5);
-      const costPrice = Math.max(0, Number(item.costPrice ?? item.cost_price ?? item.costo) || 0);
-      const salePrice = Math.max(0, Number(item.salePrice ?? item.sale_price ?? item.precio) || 0);
-      const sku = (item.sku ?? item.codigo ?? '').trim();
-      const imageUrl = (item.imageUrl ?? item.image_url ?? item.imagen ?? item.foto ?? '').trim();
-
-      const insRes = await client.query(`
-        INSERT INTO inventory_items (
-          studio_id, owner_user_id, name, category, unit, quantity, min_stock_alert, cost_price, sale_price, sku, image_url
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id
-      `, [studioId, ownerUserId, name, category, unit, quantity, minStockAlert, costPrice, salePrice, sku, imageUrl]);
-
-      if (quantity > 0) {
-        await client.query(`
-          INSERT INTO inventory_movements (
-            item_id, studio_id, movement_type, quantity, unit_price, total_amount, from_user_id, notes
-          ) VALUES ($1, $2, 'adjustment', $3, $4, $5, $6, 'Carga masiva vía importación CSV')
-        `, [
-          insRes.rows[0].id,
-          studioId,
-          quantity,
-          costPrice,
-          quantity * costPrice,
-          request.user.id
-        ]);
-      }
-      importedCount++;
-    }
-
-    await client.query('COMMIT');
-    return response.json({ ok: true, importedCount });
-  } catch (err) {
-    await client.query('ROLLBACK');
-    return response.status(500).json({ error: err.message });
-  } finally {
-    client.release();
-  }
-});
+app.use(createInventoryRouter({ getPool: () => pool, requireAuth }));
 
 
 async function ensureAuthSchema() {

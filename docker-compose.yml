@@ -24,7 +24,7 @@ services:
       POSTGRES_USER: tatudin
       POSTGRES_PASSWORD: tatudin
     ports:
-      - "5432:5432"
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - tatudin-postgres:/var/lib/postgresql/data
       - ./database/init.sql:/docker-entrypoint-initdb.d/001-init.sql:ro

@@ -660,8 +660,10 @@ function updateDrawerUI() {
 
   const drawerAvatarEl = document.querySelector('#drawer-avatar');
   if (drawerAvatarEl) {
-    if (currentUser.avatar_url) {
-      drawerAvatarEl.innerHTML = `<img src="${currentUser.avatar_url}" alt="${name}" />`;
+    const avatarUrl = typeof currentUser.avatar_url === 'string' ? currentUser.avatar_url.trim() : '';
+    const isSafeAvatar = /^(https?:\/\/|\/|data:image\/(png|jpeg|jpg|webp|gif);base64,)/i.test(avatarUrl);
+    if (avatarUrl && isSafeAvatar) {
+      drawerAvatarEl.innerHTML = `<img src="${escapeHtml(avatarUrl)}" alt="${escapeHtml(name)}" />`;
     } else {
       drawerAvatarEl.textContent = initials;
     }

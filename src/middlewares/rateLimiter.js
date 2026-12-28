@@ -1,8 +1,10 @@
 // In-memory sliding window rate limiter
-const rateLimitStores = new Map();
+const allRateLimitStores = [];
 
 export function resetRateLimits() {
-  rateLimitStores.clear();
+  for (const store of allRateLimitStores) {
+    store.clear();
+  }
 }
 
 /**
@@ -14,6 +16,9 @@ export function resetRateLimits() {
  * @param {Function} [options.keyGenerator] - Custom key generator function
  */
 export function createRateLimiter(options) {
+  const rateLimitStore = new Map();
+  allRateLimitStores.push(rateLimitStore);
+
   const {
     windowMs = 60 * 1000,
     max = 30,
@@ -25,18 +30,18 @@ export function createRateLimiter(options) {
   } = options;
 
   return function rateLimiter(req, res, next) {
-    if (process.env.NODE_ENV === 'test' || req.headers['x-test-suite'] === 'tatudin') {
+    if (process.env.NODE_ENV === 'test') {
       return next();
     }
 
     const key = keyGenerator(req);
     const now = Date.now();
 
-    if (!rateLimitStores.has(key)) {
-      rateLimitStores.set(key, []);
+    if (!rateLimitStore.has(key)) {
+      rateLimitStore.set(key, []);
     }
 
-    const timestamps = rateLimitStores.get(key);
+    const timestamps = rateLimitStore.get(key);
     // Remove expired timestamps
     const validTimestamps = timestamps.filter(ts => now - ts < windowMs);
 
@@ -51,13 +56,13 @@ export function createRateLimiter(options) {
     }
 
     validTimestamps.push(now);
-    rateLimitStores.set(key, validTimestamps);
+    rateLimitStore.set(key, validTimestamps);
 
     // Housekeeping: periodic cleanup if store gets large
-    if (rateLimitStores.size > 10000) {
-      for (const [k, v] of rateLimitStores.entries()) {
+    if (rateLimitStore.size > 10000) {
+      for (const [k, v] of rateLimitStore.entries()) {
         if (v.every(ts => now - ts >= windowMs)) {
-          rateLimitStores.delete(k);
+          rateLimitStore.delete(k);
         }
       }
     }

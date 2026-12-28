@@ -14,7 +14,7 @@ export function generateCsrfToken() {
  */
 export function csrfProtection(options = {}) {
   const {
-    ignoredPaths = ['/api/public', '/api/debug', '/api/health']
+    ignoredPaths = ['/api/public', '/api/health']
   } = options;
 
   return function verifyCsrf(req, res, next) {
@@ -33,10 +33,16 @@ export function csrfProtection(options = {}) {
       return next();
     }
 
+    const secFetchSite = req.headers['sec-fetch-site'];
+    if (secFetchSite === 'cross-site') {
+      return res.status(403).json({
+        error: 'Petición rechazada: origen cruzado no permitido.'
+      });
+    }
+
     // Check Origin or Referer header against host
     const origin = req.headers.origin || req.headers.referer;
     const host = req.headers.host;
-    const secFetchSite = req.headers['sec-fetch-site'];
 
     // 1. If Sec-Fetch-Site is 'same-origin' or 'none', it originated safely from the browser
     if (secFetchSite === 'same-origin' || secFetchSite === 'none') {
@@ -66,12 +72,13 @@ export function csrfProtection(options = {}) {
 
     const csrfCookie = cookies['tatudin_csrf'];
 
-    if (csrfHeader && csrfCookie && csrfHeader === csrfCookie) {
-      return next();
+    if (csrfHeader && csrfCookie && typeof csrfHeader === 'string' && csrfHeader.length === csrfCookie.length) {
+      if (crypto.timingSafeEqual(Buffer.from(csrfHeader), Buffer.from(csrfCookie))) {
+        return next();
+      }
     }
 
-    // If request has Content-Type application/json and matches origin, accept it
-    // (Standard browsers do not allow cross-origin JSON with custom headers without preflight)
+    // 4. Non-browser API clients (no Origin header) sending JSON
     if (req.headers['content-type']?.includes('application/json') && !origin) {
       return next();
     }
