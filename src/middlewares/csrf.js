@@ -14,7 +14,7 @@ export function generateCsrfToken() {
  */
 export function csrfProtection(options = {}) {
   const {
-    ignoredPaths = ['/api/public', '/api/health']
+    ignoredPaths = ['/api/public', '/api/health', '/api/auth/apple/callback']
   } = options;
 
   return function verifyCsrf(req, res, next) {

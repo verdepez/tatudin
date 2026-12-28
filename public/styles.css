@@ -9023,4 +9023,57 @@ textarea {
   }
 }
 
+.oauth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 14px 0 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.oauth-divider::before,
+.oauth-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line-soft);
+}
+
+.oauth-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.oauth-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  font-size: 13.5px;
+  font-weight: 700;
+  text-decoration: none;
+  border: 1px solid var(--line-soft);
+  transition: transform 0.15s ease, opacity 0.15s ease;
+}
+
+.oauth-btn-google {
+  background: #ffffff;
+  color: #111827;
+}
+
+.oauth-btn-apple {
+  background: #000000;
+  color: #ffffff;
+  border-color: #27272a;
+}
+
+.oauth-btn:hover {
+  opacity: 0.92;
+}
+
 

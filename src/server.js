@@ -22,6 +22,7 @@ import {
 } from './utils/auth.js';
 import { createBackofficeRouter } from './routes/backoffice.js';
 import { createInventoryRouter } from './routes/inventory.js';
+import { createOAuthRouter } from './routes/oauth.js';
 
 export { clearAuthSessionCache, clearUserSessionCache };
 
@@ -167,6 +168,7 @@ async function setSystemConfig(key, value) {
 
 // ---------------- SYSTEM FEATURES & CONFIG ----------------
 app.use(createBackofficeRouter({ getPool: () => pool, requireSuperAdmin, getSystemConfig, setSystemConfig, seedDefaultCategories }));
+app.use(createOAuthRouter({ getPool: () => pool, seedDefaultCategories, addLog }));
 // ---------------- AUTH & MULTI-STUDIO ----------------
 app.post('/api/auth/register', async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'Database not configured' });
@@ -225,10 +227,15 @@ app.post('/api/auth/login', loginRateLimiter, async (request, response) => {
 
     const user = userResult.rows[0];
 
-    // Explicitly reject login for profiles created without interactive app access
+    // Explicitly reject password login for profiles without interactive access or OAuth-only accounts
     if (user.password_hash === '!NO_LOGIN!') {
       return response.status(403).json({
         error: 'Este perfil no cuenta con acceso interactivo a la plataforma. Consulta con la administración de tu estudio.'
+      });
+    }
+    if (user.password_hash === '!OAUTH_ONLY!') {
+      return response.status(400).json({
+        error: 'Esta cuenta fue creada con Google o Apple. Inicia sesión usando ese proveedor.'
       });
     }
 
@@ -4033,6 +4040,16 @@ async function ensureAuthSchema() {
   await safeExec('CREATE INDEX idx_sched_rules_schedule_id', 'CREATE INDEX IF NOT EXISTS idx_sched_rules_schedule_id ON schedule_availability_rules (schedule_id)');
   await safeExec('CREATE INDEX idx_sessions_user_id', 'CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id)');
   await safeExec('CREATE INDEX idx_studio_memberships_user_studio', 'CREATE INDEX IF NOT EXISTS idx_studio_memberships_user_studio ON studio_memberships (user_id, studio_id)');
+  await safeExec('CREATE TABLE user_oauth_accounts', `CREATE TABLE IF NOT EXISTS user_oauth_accounts (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK (provider IN ('google', 'apple')),
+    provider_user_id TEXT NOT NULL,
+    email TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (provider, provider_user_id)
+  )`);
+  await safeExec('CREATE INDEX idx_user_oauth_accounts_user_id', 'CREATE INDEX IF NOT EXISTS idx_user_oauth_accounts_user_id ON user_oauth_accounts (user_id)');
 
   // Auto-seed sample studio data on fresh databases
   try {

@@ -305,3 +305,16 @@ WHERE NOT EXISTS (SELECT 1 FROM transactions WHERE studio_id = 1 AND description
 INSERT INTO transactions (studio_id, kind, description, amount, occurred_on)
 SELECT 1, 'expense', 'Insumos agujas y tintas', 35000, CURRENT_DATE
 WHERE NOT EXISTS (SELECT 1 FROM transactions WHERE studio_id = 1 AND description = 'Insumos agujas y tintas');
+
+-- OAuth Linked Accounts (Google / Sign in with Apple)
+CREATE TABLE IF NOT EXISTS user_oauth_accounts (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL CHECK (provider IN ('google', 'apple')),
+  provider_user_id TEXT NOT NULL,
+  email TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (provider, provider_user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_oauth_accounts_user_id ON user_oauth_accounts (user_id);

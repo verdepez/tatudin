@@ -408,6 +408,56 @@ function onboardingFooter(back = true) {
   `;
 }
 
+let oauthProviders = { google: false, apple: false };
+let oauthProvidersLoaded = false;
+
+async function ensureOAuthProvidersLoaded() {
+  if (oauthProvidersLoaded) return oauthProviders;
+  oauthProvidersLoaded = true;
+  try {
+    const res = await fetch('/api/auth/providers');
+    if (res.ok) {
+      oauthProviders = await res.json();
+    }
+  } catch {
+    // Keep defaults when offline
+  }
+  return oauthProviders;
+}
+
+function getOAuthErrorMessage() {
+  const code = new URLSearchParams(window.location.search).get('oauth_error');
+  if (!code) return '';
+  const map = {
+    google_cancelled: 'Cancelaste el inicio de sesión con Google.',
+    apple_cancelled: 'Cancelaste el inicio de sesión con Apple.',
+    invalid_state: 'La sesión de autenticación expiró. Intenta nuevamente.',
+    no_app_access: 'Tu perfil no tiene acceso interactivo habilitado en este estudio.',
+    google_not_configured: 'El inicio de sesión con Google aún no está configurado.',
+    apple_not_configured: 'El inicio de sesión con Apple aún no está configurado.'
+  };
+  return map[code] || 'No pudimos completar el inicio de sesión externo. Intenta nuevamente.';
+}
+
+function renderOAuthButtonsHtml() {
+  if (!oauthProviders.google && !oauthProviders.apple) return '';
+  return `
+    <div class="oauth-divider"><span>o continúa con</span></div>
+    <div class="oauth-actions">
+      ${oauthProviders.google ? `
+        <a href="/api/auth/google" class="oauth-btn oauth-btn-google">
+          <span>Google</span>
+        </a>
+      ` : ''}
+      ${oauthProviders.apple ? `
+        <a href="/api/auth/apple" class="oauth-btn oauth-btn-apple">
+          <span>Apple</span>
+        </a>
+      ` : ''}
+    </div>
+  `;
+}
+
 function renderOnboarding(step = 0, authMode = 'register') {
   closeModal();
   const portal = document.querySelector('#public-portal');
@@ -445,7 +495,16 @@ function renderOnboarding(step = 0, authMode = 'register') {
     return;
   }
   if (step === 1) {
+    if (!oauthProvidersLoaded) {
+      ensureOAuthProvidersLoaded().then((cfg) => {
+        if ((cfg.google || cfg.apple) && document.querySelector('.onboarding[data-step="1"]')) {
+          renderOnboarding(1, authMode);
+        }
+      });
+    }
     const isLogin = authMode === 'login';
+    const oauthErrMsg = getOAuthErrorMessage();
+    const oauthHtml = renderOAuthButtonsHtml();
     app.innerHTML = `
       <section class="onboarding auth-view-section" data-step="1">
         ${onboardingHeader(1, isLogin ? 'Bienvenido de vuelta' : 'Crea tu cuenta', isLogin ? 'Ingresa tus credenciales para acceder a tu estudio.' : 'Únete al espacio para tatuadores profesionales.', isLogin)}
@@ -454,6 +513,8 @@ function renderOnboarding(step = 0, authMode = 'register') {
           <button type="button" class="auth-tab ${!isLogin ? 'active' : ''}" data-switch-auth="register">Crear cuenta</button>
           <button type="button" class="auth-tab ${isLogin ? 'active' : ''}" data-switch-auth="login">Iniciar sesión</button>
         </div>
+
+        ${oauthErrMsg ? `<p class="form-error" style="text-align:center; margin-bottom: 10px;">${escapeHtml(oauthErrMsg)}</p>` : ''}
 
         ${isLogin ? `
           <form class="onboarding-card auth-fade" data-onboarding-form="login">
@@ -464,18 +525,19 @@ function renderOnboarding(step = 0, authMode = 'register') {
             </div>
             <button class="primary" type="submit" style="margin-top: 6px;">Iniciar sesión <span>→</span></button>
             <p class="form-error"></p>
-
+            ${oauthHtml}
             <div class="auth-switch-prompt">
               ¿No tienes una cuenta? <button type="button" class="text-button" data-switch-auth="register">Regístrate gratis</button>
             </div>
           </form>
         ` : `
           <form class="onboarding-card auth-fade" data-onboarding-form="register">
-            <label>Nombre completo<input name="fullName" value="${onboarding.fullName || ''}" placeholder="Tu nombre completo" required /></label>
+            <label>Nombre completo<input name="fullName" value="${escapeHtml(onboarding.fullName || '')}" placeholder="Tu nombre completo" autocomplete="name" required /></label>
             <label>Email<input name="email" type="email" value="${escapeHtml(onboarding.email || '')}" placeholder="artist@studio.com" autocomplete="email" required /></label>
             <label>Crea una contraseña<input name="password" type="password" placeholder="Mínimo 8 caracteres" minlength="8" autocomplete="new-password" required /></label>
             <button class="primary" type="submit" style="margin-top: 6px;">Crear cuenta <span>→</span></button>
             <p class="form-error"></p>
+            ${oauthHtml}
             <div class="auth-switch-prompt">
               ¿Ya tienes cuenta? <button type="button" class="text-button" data-switch-auth="login">Inicia sesión</button>
             </div>
