@@ -178,7 +178,7 @@ svg {
   align-items: center;
   justify-content: center;
   z-index: 99999;
-  transition: opacity 0.35s ease, visibility 0.35s ease;
+  transition: opacity 0.2s ease, visibility 0.2s ease;
 }
 
 #app-splash.fade-out {
@@ -266,6 +266,7 @@ svg {
   flex-direction: column;
   z-index: 40;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .brand {
@@ -3155,7 +3156,8 @@ textarea {
   display: flex;
   flex-direction: column;
   transform: translateX(100%);
-  transition: transform 0.32s cubic-bezier(0.16, 1, 0.3, 1);
+  visibility: hidden;
+  transition: transform 0.32s cubic-bezier(0.16, 1, 0.3, 1), visibility 0.32s ease;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   box-sizing: border-box;
@@ -3163,6 +3165,7 @@ textarea {
 
 .mobile-drawer.open {
   transform: translateX(0);
+  visibility: visible;
 }
 
 .drawer-header {

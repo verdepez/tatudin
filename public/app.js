@@ -391,10 +391,11 @@ function onboardingHeader(step, title, description, isLogin = false) {
 function hideSplash() {
   const splash = document.querySelector('#app-splash');
   if (splash) {
+    splash.style.pointerEvents = 'none';
     splash.classList.add('fade-out');
     setTimeout(() => {
       if (splash.parentNode) splash.style.display = 'none';
-    }, 400);
+    }, 220);
   }
 }
 
@@ -690,6 +691,8 @@ function openMobileDrawer() {
     setTimeout(() => scrim.classList.add('open'), 10);
   }
   if (drawer) {
+    drawer.removeAttribute('inert');
+    drawer.setAttribute('aria-hidden', 'false');
     drawer.classList.add('open');
   }
   document.body.style.overflow = 'hidden';
@@ -698,7 +701,11 @@ function openMobileDrawer() {
 function closeMobileDrawer() {
   const drawer = document.querySelector('#mobile-drawer');
   const scrim = document.querySelector('#mobile-drawer-scrim');
-  if (drawer) drawer.classList.remove('open');
+  if (drawer) {
+    drawer.classList.remove('open');
+    drawer.setAttribute('inert', '');
+    drawer.setAttribute('aria-hidden', 'true');
+  }
   if (scrim) {
     scrim.classList.remove('open');
     setTimeout(() => {
@@ -2670,7 +2677,7 @@ async function renderAgenda() {
     <!-- Full-Width Calendar Layout -->
     <div class="agenda-liquid-layout single-panel">
       <!-- Main Calendar Area -->
-      <main class="agenda-main-calendar">
+      <div class="agenda-main-calendar">
         <section class="panel calendar-card">
           <div class="calendar-header-bar">
             <!-- View Toggle: Horaria | Mensual + Config & Filtros en el Engrane -->
@@ -2817,7 +2824,7 @@ async function renderAgenda() {
             ` : ''}
           `;
         })()}
-      </main>
+      </div>
     </div>
   `;
 }
